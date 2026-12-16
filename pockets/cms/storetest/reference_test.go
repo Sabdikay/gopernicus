@@ -44,6 +44,8 @@ type reference struct {
 	items      map[string]menus.MenuItem
 	assets     map[string]media.Asset
 	inquiries  map[string]messaging.Inquiry
+	drafts     map[string]content.Draft
+	revisions  map[string]content.Revision
 }
 
 func newReference() *reference {
@@ -55,6 +57,8 @@ func newReference() *reference {
 		items:      map[string]menus.MenuItem{},
 		assets:     map[string]media.Asset{},
 		inquiries:  map[string]messaging.Inquiry{},
+		drafts:     map[string]content.Draft{},
+		revisions:  map[string]content.Revision{},
 	}
 }
 
@@ -67,7 +71,83 @@ func (r *reference) repositories() cms.Repositories {
 		Inquiries: refInquiries{r},
 
 		InquiryMaintenance: refInquiries{r},
+
+		Drafts:    refDrafts{r},
+		Revisions: refRevisions{r},
 	}
+}
+
+// --- content.DraftRepository / content.RevisionRepository ---
+
+type refDrafts struct{ *reference }
+
+func (r refDrafts) GetDraft(_ context.Context, entryID string) (content.Draft, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	d, ok := r.drafts[entryID]
+	if !ok {
+		return content.Draft{}, sdk.ErrNotFound
+	}
+	return d, nil
+}
+
+func (r refDrafts) PutDraft(_ context.Context, d content.Draft) (content.Draft, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.entries[d.EntryID]; !ok {
+		return content.Draft{}, sdk.ErrNotFound // the foreign key SQL enforces
+	}
+	r.drafts[d.EntryID] = d
+	return d, nil
+}
+
+func (r refDrafts) DeleteDraft(_ context.Context, entryID string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.drafts[entryID]; !ok {
+		return sdk.ErrNotFound
+	}
+	delete(r.drafts, entryID)
+	return nil
+}
+
+type refRevisions struct{ *reference }
+
+func (r refRevisions) AppendRevision(_ context.Context, rev content.Revision) (content.Revision, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.entries[rev.EntryID]; !ok {
+		return content.Revision{}, sdk.ErrNotFound
+	}
+	if rev.ID == "" {
+		rev.ID = ids.MustGenerate()
+	}
+	if _, dup := r.revisions[rev.ID]; dup {
+		return content.Revision{}, sdk.ErrAlreadyExists
+	}
+	r.revisions[rev.ID] = rev
+	return rev, nil
+}
+
+func (r refRevisions) ListRevisions(_ context.Context, entryID string, limit int) ([]content.Revision, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := []content.Revision{}
+	for _, rev := range r.revisions {
+		if rev.EntryID == entryID {
+			out = append(out, rev)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // --- content.EntryRepository ---
@@ -96,6 +176,11 @@ func (r refEntries) Update(_ context.Context, id string, e content.Entry) (conte
 	if _, ok := r.entries[id]; !ok {
 		return content.Entry{}, sdk.ErrNotFound
 	}
+	for xid, ex := range r.entries {
+		if xid != id && ex.Type == e.Type && ex.Slug == e.Slug {
+			return content.Entry{}, sdk.ErrAlreadyExists
+		}
+	}
 	r.entries[id] = e
 	return e, nil
 }
@@ -109,6 +194,19 @@ func (r refEntries) Get(_ context.Context, id string) (content.Entry, error) {
 	}
 	e.TermIDs = append([]string(nil), r.entryTerms[id]...)
 	return e, nil
+}
+
+func (r refEntries) GetMany(_ context.Context, ids []string) (map[string]content.Entry, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := map[string]content.Entry{}
+	for _, id := range ids {
+		if e, ok := r.entries[id]; ok {
+			e.TermIDs = nil
+			out[id] = e
+		}
+	}
+	return out, nil
 }
 
 func (r refEntries) GetBySlug(_ context.Context, typ, slug string) (content.Entry, error) {
@@ -131,6 +229,12 @@ func (r refEntries) Delete(_ context.Context, id string) error {
 	}
 	delete(r.entries, id)
 	delete(r.entryTerms, id) // cascade the associations, as SQL's ON DELETE CASCADE would
+	delete(r.drafts, id)
+	for rid, rev := range r.revisions {
+		if rev.EntryID == id {
+			delete(r.revisions, rid)
+		}
+	}
 	return nil
 }
 
@@ -139,7 +243,7 @@ func (r refEntries) List(_ context.Context, q content.EntryQuery) (list.Page[con
 	defer r.mu.RUnlock()
 	var all []content.Entry
 	for _, e := range r.entries {
-		if e.Type == q.Type && (q.Status == "" || e.Status == q.Status) {
+		if e.Type == q.Type && (q.Status == "" || e.Status == q.Status) && list.MatchesSearch(e.Title, q.Search) {
 			all = append(all, e)
 		}
 	}
@@ -151,7 +255,7 @@ func (r refEntries) ListByTerm(_ context.Context, termID string, q content.Entry
 	defer r.mu.RUnlock()
 	var matched []content.Entry
 	for id, e := range r.entries {
-		if e.Type != q.Type || (q.Status != "" && e.Status != q.Status) {
+		if e.Type != q.Type || (q.Status != "" && e.Status != q.Status) || !list.MatchesSearch(e.Title, q.Search) {
 			continue
 		}
 		for _, tid := range r.entryTerms[id] {
@@ -356,6 +460,11 @@ func (r refTerms) Update(_ context.Context, id string, t taxonomy.Term) (taxonom
 	if _, ok := r.terms[id]; !ok {
 		return taxonomy.Term{}, sdk.ErrNotFound
 	}
+	for xid, ex := range r.terms {
+		if xid != id && ex.Kind == t.Kind && ex.Slug == t.Slug {
+			return taxonomy.Term{}, sdk.ErrAlreadyExists
+		}
+	}
 	r.terms[id] = t
 	return t, nil
 }
@@ -479,6 +588,33 @@ func (r refMenus) UpdateItem(_ context.Context, id string, item menus.MenuItem) 
 	return item, nil
 }
 
+func (r refMenus) UpdateMenu(_ context.Context, id string, m menus.Menu) (menus.Menu, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	cur, ok := r.menus[id]
+	if !ok {
+		return menus.Menu{}, sdk.ErrNotFound
+	}
+	cur.Name, cur.UpdatedAt = m.Name, m.UpdatedAt
+	r.menus[id] = cur
+	return cur, nil
+}
+
+func (r refMenus) DeleteMenu(_ context.Context, id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.menus[id]; !ok {
+		return sdk.ErrNotFound
+	}
+	delete(r.menus, id)
+	for iid, it := range r.items {
+		if it.MenuID == id {
+			delete(r.items, iid)
+		}
+	}
+	return nil
+}
+
 func (r refMenus) DeleteItem(_ context.Context, id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -508,6 +644,30 @@ func (r refAssets) Get(_ context.Context, id string) (media.Asset, error) {
 	if !ok {
 		return media.Asset{}, sdk.ErrNotFound
 	}
+	return a, nil
+}
+
+func (r refAssets) GetMany(_ context.Context, ids []string) (map[string]media.Asset, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := map[string]media.Asset{}
+	for _, id := range ids {
+		if a, ok := r.assets[id]; ok {
+			out[id] = a
+		}
+	}
+	return out, nil
+}
+
+func (r refAssets) UpdateAlt(_ context.Context, id, alt string) (media.Asset, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	a, ok := r.assets[id]
+	if !ok {
+		return media.Asset{}, sdk.ErrNotFound
+	}
+	a.Alt = alt
+	r.assets[id] = a
 	return a, nil
 }
 

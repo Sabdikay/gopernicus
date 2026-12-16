@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gopernicus/gopernicus/pockets/cms/domain/content"
+	"github.com/gopernicus/gopernicus/pockets/cms/domain/content/richtext"
 	"github.com/gopernicus/gopernicus/sdk"
 	sdkevents "github.com/gopernicus/gopernicus/sdk/capabilities/events"
 
@@ -26,9 +27,14 @@ type Clock func() time.Time
 // Input is the host-agnostic write payload for an entry: the spine fields plus
 // the custom Fields bag and hierarchy hints. The service validates Fields
 // against the type's FieldDefs and gates hierarchy on the type's Hierarchical
-// capability.
+// capability. Body is a rich-text document (JSON) or plain text, which is
+// lifted to one; it is always stored as canonical document JSON.
 type Input struct {
-	Title     string
+	Title string
+	// Slug, when set, is the entry's URL slug (slugified). Empty derives it
+	// from Title on create and keeps the current slug on edit, so a title edit
+	// never moves a published URL. Singletons always take the type's slug.
+	Slug      string
 	Excerpt   string
 	Body      string
 	Author    string
@@ -50,6 +56,10 @@ type Service struct {
 	ids    sdk.IDGenerator
 	clock  Clock
 	events sdkevents.Emitter
+
+	// drafts and revisions are the optional working copy (SetWorkingCopy).
+	drafts    content.DraftRepository
+	revisions content.RevisionRepository
 }
 
 // NewService constructs a Service. A nil clock defaults to time.Now. ids is the
@@ -83,9 +93,21 @@ func (s *Service) Create(ctx context.Context, typeSlug string, in Input) (conten
 		return content.Entry{}, fmt.Errorf("content type %q not registered: %w", typeSlug, sdk.ErrNotFound)
 	}
 
-	e, err := content.NewEntry(s.ids, typeSlug, in.Title, in.Excerpt, in.Body, in.Author, in.Status, in.Template, s.clock())
+	body, err := normalizeBody(in.Body)
 	if err != nil {
 		return content.Entry{}, err
+	}
+	e, err := content.NewEntry(s.ids, typeSlug, in.Title, in.Excerpt, body, in.Author, in.Status, in.Template, s.clock())
+	if err != nil {
+		return content.Entry{}, err
+	}
+	if in.Slug != "" {
+		if err := e.SetSlug(in.Slug); err != nil {
+			return content.Entry{}, err
+		}
+	}
+	if ct.Singleton {
+		e.Slug = ct.Slug
 	}
 	if !ct.SupportsTemplate(e.Template) {
 		return content.Entry{}, fmt.Errorf("content type %q does not support template %q: %w", typeSlug, e.Template, sdk.ErrInvalidInput)
@@ -107,6 +129,17 @@ func (s *Service) Create(ctx context.Context, typeSlug string, in Input) (conten
 // Edit loads the entry, applies the spine edit and revalidated fields, and
 // persists it.
 func (s *Service) Edit(ctx context.Context, id string, in Input) (content.Entry, error) {
+	updated, err := s.edit(ctx, id, in)
+	if err != nil {
+		return content.Entry{}, err
+	}
+	s.emit(ctx, newContentUpdated(updated.ID))
+	return updated, nil
+}
+
+// edit is Edit without the event, so Publish can apply a draft and emit
+// content.published instead.
+func (s *Service) edit(ctx context.Context, id string, in Input) (content.Entry, error) {
 	e, err := s.entries.Get(ctx, id)
 	if err != nil {
 		return content.Entry{}, err
@@ -115,8 +148,20 @@ func (s *Service) Edit(ctx context.Context, id string, in Input) (content.Entry,
 	if !ok {
 		return content.Entry{}, fmt.Errorf("content type %q not registered: %w", e.Type, sdk.ErrNotFound)
 	}
-	if err := e.ApplyEdit(in.Title, in.Excerpt, in.Body, in.Author, in.Status, in.Template, s.clock()); err != nil {
+	body, err := normalizeBody(in.Body)
+	if err != nil {
 		return content.Entry{}, err
+	}
+	if err := e.ApplyEdit(in.Title, in.Excerpt, body, in.Author, in.Status, in.Template, s.clock()); err != nil {
+		return content.Entry{}, err
+	}
+	if in.Slug != "" {
+		if err := e.SetSlug(in.Slug); err != nil {
+			return content.Entry{}, err
+		}
+	}
+	if ct.Singleton {
+		e.Slug = ct.Slug
 	}
 	if !ct.SupportsTemplate(e.Template) {
 		return content.Entry{}, fmt.Errorf("content type %q does not support template %q: %w", e.Type, e.Template, sdk.ErrInvalidInput)
@@ -127,12 +172,7 @@ func (s *Service) Edit(ctx context.Context, id string, in Input) (content.Entry,
 	if e.Fields, err = s.validateFields(ctx, e.Type, in.Fields); err != nil {
 		return content.Entry{}, err
 	}
-	updated, err := s.entries.Update(ctx, id, e)
-	if err != nil {
-		return content.Entry{}, err
-	}
-	s.emit(ctx, newContentUpdated(updated.ID))
-	return updated, nil
+	return s.entries.Update(ctx, id, e)
 }
 
 // Get returns the entry with the given id, or sdk.ErrNotFound.
@@ -146,6 +186,26 @@ func (s *Service) GetBySlug(ctx context.Context, typ, slug string) (content.Entr
 	return s.entries.GetBySlug(ctx, typ, slug)
 }
 
+// GetMany returns the entries with the given ids (spine and fields), keyed by
+// id; absent ids are left out.
+func (s *Service) GetMany(ctx context.Context, ids []string) (map[string]content.Entry, error) {
+	return s.entries.GetMany(ctx, ids)
+}
+
+// GetSingleton returns the one entry of a singleton type (site settings), or
+// sdk.ErrNotFound when it has not been created yet. A non-singleton type is
+// sdk.ErrInvalidInput.
+func (s *Service) GetSingleton(ctx context.Context, typeSlug string) (content.Entry, error) {
+	ct, ok := s.registry.Type(typeSlug)
+	if !ok {
+		return content.Entry{}, fmt.Errorf("content type %q not registered: %w", typeSlug, sdk.ErrNotFound)
+	}
+	if !ct.Singleton {
+		return content.Entry{}, fmt.Errorf("content type %q is not a singleton: %w", typeSlug, sdk.ErrInvalidInput)
+	}
+	return s.entries.GetBySlug(ctx, typeSlug, ct.Slug)
+}
+
 // List returns a cursor-paginated page of entries matching q.
 func (s *Service) List(ctx context.Context, q content.EntryQuery) (list.Page[content.Entry], error) {
 	return s.entries.List(ctx, q)
@@ -157,15 +217,30 @@ func (s *Service) ListByTerm(ctx context.Context, termID string, q content.Entry
 	return s.entries.ListByTerm(ctx, termID, q)
 }
 
-// Publish loads the entry, marks it published, and persists it.
+// Publish publishes the entry. With a working copy wired and a draft pending,
+// it applies the draft (fully validated), then its terms, appends a revision
+// and deletes the draft; see publishDraft. Otherwise it marks the stored row
+// published and, with a working copy wired, appends a revision.
 func (s *Service) Publish(ctx context.Context, id string) (content.Entry, error) {
 	e, err := s.entries.Get(ctx, id)
 	if err != nil {
 		return content.Entry{}, err
 	}
+	if s.drafts != nil {
+		d, err := s.drafts.GetDraft(ctx, id)
+		switch {
+		case err == nil:
+			return s.publishDraft(ctx, d)
+		case !errors.Is(err, sdk.ErrNotFound):
+			return content.Entry{}, err
+		}
+	}
 	e.Publish(s.clock())
 	updated, err := s.entries.Update(ctx, id, e)
 	if err != nil {
+		return content.Entry{}, err
+	}
+	if err := s.appendRevision(ctx, updated, e.TermIDs); err != nil {
 		return content.Entry{}, err
 	}
 	s.emit(ctx, newContentPublished(updated.ID))
@@ -205,34 +280,43 @@ func (s *Service) SetTerms(ctx context.Context, entryID string, termIDs []string
 	return nil
 }
 
-// validateFields runs the Registry's schema validation (required + kind
-// coercion) and then verifies relation/image targets resolve to existing
-// entries of the declared RelTo type. Relation integrity that the pure Registry
-// cannot check (existence) is enforced here, where the store is in reach.
+// validateFields runs the Registry's schema validation (required, kind
+// coercion, structured values) and then verifies that every relation reference
+// — top-level or nested inside blocks and lists — resolves to an existing entry
+// of the declared RelTo type. Existence is enforced here, where the store is in
+// reach.
 func (s *Service) validateFields(ctx context.Context, typeSlug string, in content.Fields) (content.Fields, error) {
-	out, err := s.registry.ValidateFields(typeSlug, in)
+	out, refs, err := s.registry.ValidateEntryFields(typeSlug, in)
 	if err != nil {
 		return nil, err
 	}
-	ct, _ := s.registry.Type(typeSlug)
-	for _, def := range ct.Fields {
-		if def.Kind != content.KindRelation {
+	for _, ref := range refs {
+		if ref.Kind != content.KindRelation {
 			continue
 		}
-		targetID := out[def.Key].Raw
-		if targetID == "" {
-			continue
-		}
-		target, err := s.entries.Get(ctx, targetID)
+		target, err := s.entries.Get(ctx, ref.ID)
 		if err != nil {
 			if errors.Is(err, sdk.ErrNotFound) {
-				return nil, fmt.Errorf("relation field %q points to missing entry %q: %w", def.Key, targetID, sdk.ErrInvalidInput)
+				return nil, fmt.Errorf("relation field %q points to missing entry %q: %w", ref.Path, ref.ID, sdk.ErrInvalidInput)
 			}
 			return nil, err
 		}
-		if target.Type != def.RelTo {
-			return nil, fmt.Errorf("relation field %q must point to a %q, got %q: %w", def.Key, def.RelTo, target.Type, sdk.ErrInvalidInput)
+		if target.Type != ref.RelTo {
+			return nil, fmt.Errorf("relation field %q must point to a %q, got %q: %w", ref.Path, ref.RelTo, target.Type, sdk.ErrInvalidInput)
 		}
 	}
 	return out, nil
+}
+
+// normalizeBody stores Body as a canonical rich-text document, lifting plain
+// text, within the per-value size limit.
+func normalizeBody(raw string) (string, error) {
+	if len(raw) > content.MaxFieldValueBytes {
+		return "", fmt.Errorf("body is larger than %d bytes: %w", content.MaxFieldValueBytes, sdk.ErrInvalidInput)
+	}
+	body, err := richtext.NormalizeString(raw)
+	if err != nil {
+		return "", fmt.Errorf("body: %w", err)
+	}
+	return body, nil
 }

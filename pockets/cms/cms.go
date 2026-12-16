@@ -15,6 +15,7 @@ package cms
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/gopernicus/gopernicus/pockets"
 	"github.com/gopernicus/gopernicus/pockets/cms/domain/content"
@@ -22,6 +23,7 @@ import (
 	"github.com/gopernicus/gopernicus/pockets/cms/domain/menus"
 	"github.com/gopernicus/gopernicus/pockets/cms/domain/messaging"
 	"github.com/gopernicus/gopernicus/pockets/cms/domain/taxonomy"
+	"github.com/gopernicus/gopernicus/pockets/cms/internal/inbound/adminapi"
 	inbound "github.com/gopernicus/gopernicus/pockets/cms/internal/inbound/cms"
 	"github.com/gopernicus/gopernicus/pockets/cms/internal/logic/entrysvc"
 	"github.com/gopernicus/gopernicus/pockets/cms/internal/logic/mediasvc"
@@ -35,6 +37,9 @@ import (
 	"github.com/gopernicus/gopernicus/sdk/pkg/environment"
 	"github.com/gopernicus/gopernicus/sdk/pkg/web"
 )
+
+// defaultAdminPath is Config.AdminPath when unset.
+const defaultAdminPath = "admin"
 
 // Admin and mail posture errors returned by Register. A refused configuration
 // registers nothing.
@@ -72,6 +77,14 @@ type Repositories struct {
 	// retention schedule calls PurgeBefore and its erasure runbook calls
 	// DeleteByEmail on the eraser it wired here.
 	InquiryMaintenance messaging.InquiryEraser
+
+	// Drafts and Revisions are the OPTIONAL working copy (the bundled stores
+	// fill both). With both set, an editor's autosave goes to a draft that
+	// the public site never shows until publish, and each publish appends a
+	// revision. With either nil, the draft routes are not mounted, publish
+	// writes the entry directly, and Register logs working_copy=absent.
+	Drafts    content.DraftRepository
+	Revisions content.RevisionRepository
 }
 
 // TemplateBinding binds a dev-authored render func to a registered type's
@@ -90,6 +103,24 @@ type Config struct {
 	Types     []content.ContentType // host-registered custom types
 	Templates []TemplateBinding     // host (type,template) → render func
 	Cache     cacher.Storer         // nil → no public-page caching
+	// Kinds and Blocks register plugin field kinds and block types (namespaced
+	// names like "acme/hero" for plugins); they register before Types, which
+	// may then use them.
+	Kinds  []content.FieldKindDef
+	Blocks []content.BlockDef
+	// Theme renders the public site (pockets/cms/views/base is the default
+	// implementation). Nil falls back to Views' public methods. With a Theme
+	// and nil Views the public site mounts and no admin pages do.
+	Theme Theme
+	// SiteName and SiteURL describe the site to every public page; SiteURL is
+	// the absolute origin (e.g. https://example.org) used for canonical and
+	// og:image URLs, and "" leaves them out. (env: CMS_SITE_NAME, CMS_SITE_URL)
+	SiteName string `env:"CMS_SITE_NAME"`
+	SiteURL  string `env:"CMS_SITE_URL"`
+	// SettingsType names a registered singleton type whose entry every public
+	// page carries as Page.Settings (site-wide settings editable in the admin).
+	// "" for none.
+	SettingsType string
 	// PageCache controls public-page TTL, body limit and optional host scope.
 	// Zero config selects 60 seconds and 1 MiB; negative TTL disables caching.
 	PageCache cacher.PageConfig
@@ -109,6 +140,12 @@ type Config struct {
 	// on both sides. Nil or empty selects DefaultAllowedMediaTypes(); an upload
 	// outside the list answers 400 naming the allowed types; an entry
 	// mime.ParseMediaType rejects is refused (sdk.ErrInvalidInput).
+	//
+	// An image upload records its width and height, which themes emit on
+	// <img> so the browser reserves the space. PNG, JPEG and GIF are read
+	// out of the box; for WebP, the host adds a blank import of
+	// golang.org/x/image/webp to its main package (cms itself stays free
+	// of the dependency). An unread type uploads fine and records 0x0.
 	AllowedMediaTypes []string
 
 	// IDs is the app's entity-ID strategy, decided once at wiring (amended D9):
@@ -140,6 +177,14 @@ type Config struct {
 	// RuntimeMode refuses it (ErrAdminUngatedRefused); beside a non-empty
 	// AdminMiddleware it is ErrAdminAcknowledgedWithMiddleware in every mode.
 	AdminUngatedAcknowledged bool
+
+	// AdminPath is the URL path the goth-free admin lives under: the admin
+	// JSON API at /{AdminPath}/api, the preview at /{AdminPath}/preview/{id},
+	// and the host mounts AdminHandler at /{AdminPath}. Empty selects "admin".
+	// Lowercase letters, digits, '-' and '_', in one or more '/'-separated
+	// segments; anything else is refused (sdk.ErrInvalidInput). The goth
+	// admin pages stay at /admin. (env: CMS_ADMIN_PATH)
+	AdminPath string `env:"CMS_ADMIN_PATH"`
 
 	// RuntimeMode is the host's deployment posture, resolved by the composition
 	// root from the process environment (no env tag). Zero is mode-blind. A
@@ -181,6 +226,16 @@ func Register(m pockets.Mount, repos Repositories, cfg Config) error {
 	if err := registerSeedTypes(registry); err != nil {
 		return err
 	}
+	for _, k := range cfg.Kinds {
+		if err := registry.RegisterKind(k); err != nil {
+			return err
+		}
+	}
+	for _, b := range cfg.Blocks {
+		if err := registry.RegisterBlock(b); err != nil {
+			return err
+		}
+	}
 	for _, ct := range cfg.Types {
 		if err := registry.Register(ct); err != nil {
 			return err
@@ -198,9 +253,28 @@ func Register(m pockets.Mount, repos Repositories, cfg Config) error {
 			return err
 		}
 	}
+	if err := registry.Check(); err != nil {
+		return err
+	}
+	if cfg.SettingsType != "" {
+		st, ok := registry.Type(cfg.SettingsType)
+		if !ok || !st.Singleton {
+			return fmt.Errorf("cms: Config.SettingsType %q is not a registered singleton type: %w", cfg.SettingsType, sdk.ErrInvalidInput)
+		}
+	}
+	if cfg.Theme != nil {
+		if err := cfg.Theme.Check(inbound.ThemeSchema{Types: registry.Types(), Blocks: registry.Blocks()}); err != nil {
+			return fmt.Errorf("cms: Config.Theme: %w", err)
+		}
+	}
 
 	ids := cfg.IDs.Or(sdk.UUIDv7())
 	entrySvc := entrysvc.NewService(repos.Entries, registry, ids, nil, m.Events)
+	entrySvc.SetWorkingCopy(repos.Drafts, repos.Revisions)
+	workingCopy := "absent"
+	if entrySvc.HasWorkingCopy() {
+		workingCopy = "wired"
+	}
 	termSvc := taxonomysvc.NewService(repos.Terms, ids, nil)
 	menuSvc := menussvc.NewService(repos.Menus, ids, nil)
 	mediaSvc := mediasvc.NewService(repos.Media, cfg.Blobs, ids, nil)
@@ -209,7 +283,7 @@ func Register(m pockets.Mount, repos Repositories, cfg Config) error {
 	}
 	contactSvc := messagingsvc.NewService(repos.Inquiries, cfg.Mailer, cfg.MailFrom, cfg.ContactTo, ids, nil)
 
-	inbound.Mount(m.Router, inbound.Deps{
+	inboundDeps := inbound.Deps{
 		Registry:       registry,
 		Entries:        entrySvc,
 		Taxo:           termSvc,
@@ -217,19 +291,43 @@ func Register(m pockets.Mount, repos Repositories, cfg Config) error {
 		Media:          mediaSvc,
 		Contact:        contactSvc,
 		MaxUploadBytes: cfg.MaxUploadBytes,
-	}, cfg.Views, cfg.Cache, cfg.PageCache, cfg.AdminMiddleware, gated || cfg.AdminUngatedAcknowledged)
+		Theme:          cfg.Theme,
+		Site:           inbound.SiteConfig{Name: cfg.SiteName, URL: cfg.SiteURL, SettingsType: cfg.SettingsType},
+	}
+	inbound.Mount(m.Router, inboundDeps, cfg.Views, cfg.Cache, cfg.PageCache, cfg.AdminMiddleware, gated || cfg.AdminUngatedAcknowledged)
 
-	// With nil Views no admin surface exists, so there is nothing to warn about.
-	if m.Logger != nil && cfg.Views != nil && !gated {
+	// The admin JSON API (the goth-free admin's server half) and the preview
+	// route mount whenever the admin is enabled, with or without Views.
+	if gated || cfg.AdminUngatedAcknowledged {
+		adminapi.Mount(m.Router, adminapi.Deps{
+			Prefix:         cfg.AdminPrefix() + "/api",
+			Registry:       registry,
+			Entries:        entrySvc,
+			Terms:          termSvc,
+			Menus:          menuSvc,
+			Media:          mediaSvc,
+			Inquiries:      contactSvc,
+			MaxUploadBytes: cfg.MaxUploadBytes,
+			PageCache:      cfg.Cache,
+			Logger:         m.Logger,
+		}, cfg.AdminMiddleware)
+		// Preview renders an entry's working copy through the Theme.
+		inbound.MountPreview(m.Router, cfg.AdminPrefix(), inboundDeps, cfg.AdminMiddleware)
+	}
+
+	// An acknowledged ungated admin always mounts (the admin API needs no
+	// Views). With neither Views nor a gate, the not-mounted warning stays quiet: a
+	// theme-only or headless host has no admin to miss.
+	if m.Logger != nil && !gated {
 		if cfg.AdminUngatedAcknowledged {
 			m.Logger.Warn("cms: admin routes mounted UNGATED by Config.AdminUngatedAcknowledged — development only; production refuses it", "posture_waiver", "AdminUngatedAcknowledged")
-		} else {
+		} else if cfg.Views != nil {
 			m.Logger.Warn("cms: admin routes NOT mounted (404/405): Config.AdminMiddleware is empty (deny-by-absence) — pass a gate that authorizes, or set Config.AdminUngatedAcknowledged for a development demo", "admin_mounted", false)
 		}
 	}
 
 	if m.Logger != nil {
-		m.Logger.Info("registered cms pocket", "inquiry_maintenance", inquiryMaintenance)
+		m.Logger.Info("registered cms pocket", "inquiry_maintenance", inquiryMaintenance, "working_copy", workingCopy)
 		if inquiryMaintenance == "absent" && cfg.RuntimeMode.IsProduction() {
 			m.Logger.Warn("cms: Repositories.InquiryMaintenance is nil — stored inquiries (name, email, message) can never be deleted or purged; wire the store's messaging.InquiryEraser and schedule PurgeBefore", "inquiry_maintenance", "absent", "runtime_mode", cfg.RuntimeMode.String())
 		}
@@ -241,7 +339,36 @@ func Register(m pockets.Mount, repos Repositories, cfg Config) error {
 // checkPosture validates the admin-gate and mail-transport wiring before
 // anything is registered. Zero RuntimeMode is mode-blind: only the
 // contradictory acknowledgement is refused.
+// AdminPrefix returns the rooted admin path, "/admin" unless AdminPath sets
+// another. Register refuses a malformed AdminPath before using it.
+func (c Config) AdminPrefix() string {
+	p := strings.Trim(c.AdminPath, "/")
+	if p == "" {
+		p = defaultAdminPath
+	}
+	return "/" + p
+}
+
+// validAdminPath reports whether p (slashes trimmed) is one or more segments
+// of lowercase letters, digits, '-' and '_'.
+func validAdminPath(p string) bool {
+	for _, seg := range strings.Split(strings.Trim(p, "/"), "/") {
+		if seg == "" {
+			return false
+		}
+		for _, c := range seg {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func checkPosture(cfg Config) error {
+	if cfg.AdminPath != "" && !validAdminPath(cfg.AdminPath) {
+		return fmt.Errorf("cms: Config.AdminPath %q must be lowercase letters, digits, '-' and '_' in '/'-separated segments: %w", cfg.AdminPath, sdk.ErrInvalidInput)
+	}
 	if cfg.RuntimeMode != "" {
 		if err := environment.ValidateMode(cfg.RuntimeMode); err != nil {
 			return fmt.Errorf("cms: Config.RuntimeMode: %w", err)

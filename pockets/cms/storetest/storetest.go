@@ -65,6 +65,9 @@ func Run(t *testing.T, newRepos func(t *testing.T) cms.Repositories) {
 		t.Run("CursorPagination", func(t *testing.T) { testEntriesPagination(t, newRepos(t)) })
 		t.Run("StaleAndEmptyCursor", func(t *testing.T) { testEntriesCursorEdges(t, newRepos(t)) })
 		t.Run("TimestampPrecision", func(t *testing.T) { testEntriesPrecision(t, newRepos(t)) })
+		t.Run("GetMany", func(t *testing.T) { testEntriesGetMany(t, newRepos(t)) })
+		t.Run("SearchTitle", func(t *testing.T) { testEntriesSearchTitle(t, newRepos(t)) })
+		t.Run("TextByteExact", func(t *testing.T) { testEntriesTextByteExact(t, newRepos(t)) })
 		t.Run("List", func(t *testing.T) {
 			runEntriesPagedFamily(t, newRepos,
 				func(repos cms.Repositories, ctx context.Context, req listing.Request) (listing.Page[content.Entry], error) {
@@ -99,6 +102,7 @@ func Run(t *testing.T, newRepos func(t *testing.T) cms.Repositories) {
 		t.Run("Items", func(t *testing.T) { testMenuItems(t, newRepos(t)) })
 		t.Run("DBGeneratedIDOnEmpty", func(t *testing.T) { testMenusDBGeneratedID(t, newRepos(t)) })
 		t.Run("SuppliedIDStoredVerbatim", func(t *testing.T) { testMenusSuppliedID(t, newRepos(t)) })
+		t.Run("UpdateAndDelete", func(t *testing.T) { testMenusUpdateAndDelete(t, newRepos(t)) })
 	})
 
 	t.Run("Media", func(t *testing.T) {
@@ -107,6 +111,13 @@ func Run(t *testing.T, newRepos func(t *testing.T) cms.Repositories) {
 		t.Run("ListNewestFirst", func(t *testing.T) { testMediaListOrder(t, newRepos(t)) })
 		t.Run("DBGeneratedIDOnEmpty", func(t *testing.T) { testMediaDBGeneratedID(t, newRepos(t)) })
 		t.Run("SuppliedIDStoredVerbatim", func(t *testing.T) { testMediaSuppliedID(t, newRepos(t)) })
+		t.Run("DimensionsAltGetMany", func(t *testing.T) { testMediaDimensionsAndAlt(t, newRepos(t)) })
+	})
+
+	t.Run("WorkingCopy", func(t *testing.T) {
+		t.Run("DraftsRoundTrip", func(t *testing.T) { testDraftsRoundTrip(t, newRepos(t)) })
+		t.Run("RevisionsAppendAndList", func(t *testing.T) { testRevisionsAppendAndList(t, newRepos(t)) })
+		t.Run("Cascades", func(t *testing.T) { testWorkingCopyCascades(t, newRepos(t)) })
 	})
 
 	t.Run("Inquiries", func(t *testing.T) {
@@ -310,6 +321,25 @@ func testEntriesUniqueness(t *testing.T, repos cms.Repositories) {
 	other := newEntry("e-uniq-3", "page", "same-slug", "Same Slug", content.StatusDraft, suiteBase)
 	if _, err := repo.Create(ctx, other); err != nil {
 		t.Errorf("Create same slug different type: err=%v, want nil", err)
+	}
+	// An Update that moves an entry onto a taken (type,slug) collides too, and
+	// leaves the entry as it was; keeping its own slug does not collide.
+	b := newEntry("e-uniq-4", "article", "other-slug", "Other Slug", content.StatusDraft, suiteBase)
+	if _, err := repo.Create(ctx, b); err != nil {
+		t.Fatalf("Create second article: %v", err)
+	}
+	moved := b
+	moved.Slug = "same-slug"
+	if _, err := repo.Update(ctx, b.ID, moved); !errors.Is(err, sdk.ErrAlreadyExists) {
+		t.Errorf("Update onto a taken (type,slug): err=%v, want ErrAlreadyExists", err)
+	}
+	if got, err := repo.Get(ctx, b.ID); err != nil || got.Slug != "other-slug" {
+		t.Errorf("after refused Update: slug=%q err=%v, want other-slug", got.Slug, err)
+	}
+	kept := b
+	kept.Title = "Retitled"
+	if _, err := repo.Update(ctx, b.ID, kept); err != nil {
+		t.Errorf("Update keeping its own slug: err=%v, want nil", err)
 	}
 }
 
@@ -553,6 +583,27 @@ func testTermsUniqueness(t *testing.T, repos cms.Repositories) {
 	t3, _ := taxonomy.NewTerm(ids, taxonomy.KindTag, "Duplicate", "", suiteBase)
 	if _, err := repo.Create(ctx, t3); err != nil {
 		t.Errorf("Create same slug different kind: err=%v, want nil", err)
+	}
+
+	// Update onto a taken (kind,slug) collides too, and leaves the term as it was.
+	t4, _ := taxonomy.NewTerm(ids, taxonomy.KindCategory, "Other", "", suiteBase)
+	other, err := repo.Create(ctx, t4)
+	if err != nil {
+		t.Fatalf("Create other: %v", err)
+	}
+	moved := other
+	moved.Slug = "duplicate"
+	if _, err := repo.Update(ctx, other.ID, moved); !errors.Is(err, sdk.ErrAlreadyExists) {
+		t.Errorf("Update onto taken (kind,slug): err=%v, want ErrAlreadyExists", err)
+	}
+	if got, err := repo.Get(ctx, other.ID); err != nil || got.Slug != "other" {
+		t.Errorf("after colliding Update: slug=%q err=%v, want unchanged \"other\"", got.Slug, err)
+	}
+	// Keeping its own slug is not a collision.
+	renamed := other
+	renamed.Name = "Other Renamed"
+	if _, err := repo.Update(ctx, other.ID, renamed); err != nil {
+		t.Errorf("Update keeping own slug: err=%v, want nil", err)
 	}
 }
 
