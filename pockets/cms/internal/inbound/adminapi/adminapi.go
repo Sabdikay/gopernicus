@@ -51,7 +51,7 @@ const (
 	// ContractVersion is the admin API contract the schema endpoint reports.
 	// Admin clients check it at startup: a major mismatch blocks, a minor
 	// drift warns.
-	ContractVersion = "0.5"
+	ContractVersion = "0.6"
 
 	// maxEntryBodyBytes bounds an entry write's JSON. The registry caps each
 	// field value at content.MaxFieldValueBytes; this leaves room for several.
@@ -140,9 +140,13 @@ type Deps struct {
 	PageCache cacher.Storer
 	// Logger reports purge failures; nil discards them.
 	Logger *slog.Logger
-	// Preview reports that the host mounts the preview route (it needs a
-	// Theme); GET schema tells the admin through capabilities.preview.
-	Preview bool
+	// PreviewPath is the preview base the host mounted (cms MountPreview's
+	// {adminPrefix}/preview; it needs a Theme), "" when there is none. GET
+	// schema tells the admin through capabilities.preview and preview_path.
+	PreviewPath string
+	// PublicRoutes reports that the public entry routes are mounted (a Theme
+	// or Views); without them an entry has no url.
+	PublicRoutes bool
 }
 
 // Mount registers the admin API on r. adminMW is the host's admin gate; the
@@ -158,7 +162,7 @@ func Mount(r pockets.RouteRegistrar, d Deps, adminMW []web.Middleware) {
 	h := &handlers{
 		registry: d.Registry, entries: d.Entries, terms: d.Terms, menus: d.Menus,
 		media: d.Media, inquiries: d.Inquiries, maxUploadBytes: d.MaxUploadBytes,
-		preview: d.Preview,
+		previewPath: d.PreviewPath, publicRoutes: d.PublicRoutes,
 	}
 	inner := slices.Clone(adminMW)
 	if p := newPurger(d.PageCache, d.Logger); p != nil {
@@ -227,7 +231,8 @@ type handlers struct {
 	media          mediaService
 	inquiries      inquiryService
 	maxUploadBytes int64
-	preview        bool
+	previewPath    string
+	publicRoutes   bool
 }
 
 // guard refuses cross-origin browser requests and, on unsafe methods, any

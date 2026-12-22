@@ -338,7 +338,9 @@ func Register(m pockets.Mount, repos Repositories, cfg Config) error {
 			MaxUploadBytes: cfg.MaxUploadBytes,
 			PageCache:      cfg.Cache,
 			Logger:         m.Logger,
-			Preview:        preview,
+			PreviewPath:    preview,
+			// The same condition inbound.Mount uses to mount the public routes.
+			PublicRoutes: cfg.Theme != nil || cfg.Views != nil,
 		}, cfg.AdminMiddleware)
 	}
 
